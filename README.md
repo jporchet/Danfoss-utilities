@@ -88,14 +88,75 @@ Ne publiez jamais ces valeurs, et régénérez-les si elles ont été exposées.
 ./venv/bin/python danfoss_heating.py --db danfoss_history.db --export exports/utile.csv.gz --utile
 ```
 
-### Table `readings`
+### Structure de la base (`danfoss_history.db`)
 
-| Colonne | Contenu |
-|---|---|
-| `ts_utc` | date et heure du relevé (UTC, ISO 8601) |
-| `device_id`, `name` | identifiant et nom du thermostat |
-| `code` | nom de la donnée (`temp_current`, `temp_set`, `mode`, `output_status`, `battery_percentage`, …) |
-| `value_num`, `value_text` | valeur numérique et valeur texte |
+Une seule table, au format « une ligne par mesure » : chaque cycle de collecte ajoute une ligne par
+appareil et par code d'état (environ 25 codes par thermostat). Les 4 thermostats et le contrôleur
+produisent donc environ 100 lignes par cycle, soit une base de l'ordre de 2 Mo par jour.
+
+```sql
+CREATE TABLE readings (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_utc     TEXT NOT NULL,      -- date et heure du cycle, UTC, ISO 8601 (2026-12-26T08:40:01+00:00)
+    device_id  TEXT NOT NULL,      -- identifiant Danfoss de l'appareil
+    name       TEXT,               -- nom donné dans l'application (Salon/Cuisine, Chambre Noor, …)
+    code       TEXT NOT NULL,      -- nom de la donnée (voir ci-dessous)
+    value_num  REAL,               -- valeur numérique ; les booléens valent 1.0 ou 0.0
+    value_text TEXT                -- valeur sous forme de texte (« active », « at_home », « 21.0 », …)
+);
+CREATE INDEX idx_dev_code_ts ON readings(device_id, code, ts_utc);
+```
+
+- Toutes les lignes d'un même cycle partagent le même `ts_utc`.
+- Les températures sont stockées en **°C** (convertie depuis les dixièmes de degré reçus de l'API).
+  L'humidité (`humidity_value`) est stockée telle quelle : 440 signifie 44,0 %.
+- Pour les valeurs textuelles, `value_num` est vide ; pour les nombres, `value_text` contient la même
+  valeur écrite en texte.
+- Pour lire une valeur, comparez le texte exactement : `output_status` vaut `active` ou `Inactive`, et
+  « Inactive » contient « active ».
+
+**Codes principaux d'un thermostat**
+
+| Code | Signification | Unité ou valeurs |
+|---|---|---|
+| `temp_current` | température mesurée dans la pièce | °C |
+| `temp_set` | consigne affichée par le thermostat ; elle ne suit pas le mode (reste à la valeur « présent ») | °C |
+| `mode` | mode en cours | `at_home` (présent), `leaving_home` (absent), `pause`, `holiday` (vacances), `manual` |
+| `at_home_setting`, `leaving_home_setting`, `pause_setting`, `holiday_setting` | consigne attachée à chaque mode | °C |
+| `manual_mode_fast` | consigne du mode manuel | °C |
+| `output_status` | demande de chauffe en cours (la vanne est commandée) | `active` ou `Inactive` |
+| `work_state` | état de fonctionnement | par exemple `heat_active`, `Heat` |
+| `SetpointChangeSource` | origine du dernier réglage de consigne | par exemple `schedule`, `Externally` |
+| `humidity_value` | humidité relative (selon le modèle de thermostat) | dixièmes de %, non converti |
+| `battery_percentage` | niveau de pile | % |
+| `lower_temp`, `upper_temp` | limites de consigne réglées | °C |
+| `child_lock`, `floor_sensor`, `switch`, `switch_state`, `fault`, `MeasuredValue`, `temp_mode`, `system_status_water` | état divers ; non utilisés par les scripts | |
+
+Le contrôleur (`Danfoss Icon2 Controller`) ne renvoie que `fault` et `switch`. La passerelle n'est pas lue.
+
+**Requêtes utiles** (avec `sqlite3 danfoss_history.db` ou n'importe quel client SQLite) :
+
+```sql
+-- dernières températures de chaque pièce
+SELECT name, MAX(ts_utc) AS dernier, value_num AS temp_c
+FROM readings WHERE code = 'temp_current' GROUP BY name;
+
+-- nombre de cycles par jour, pour repérer les trous de collecte
+SELECT substr(ts_utc, 1, 10) AS jour, COUNT(DISTINCT ts_utc) AS cycles
+FROM readings WHERE code = 'temp_current' GROUP BY jour ORDER BY jour;
+
+-- heures de chauffe par pièce et par jour (relevés toutes les 10 minutes)
+SELECT name, substr(ts_utc, 1, 10) AS jour,
+       ROUND(SUM(value_text = 'active') / 6.0, 1) AS heures_chauffe
+FROM readings WHERE code = 'output_status' GROUP BY name, jour;
+```
+
+Les jours de ces requêtes sont en UTC. Les scripts d'analyse, eux, découpent en heure locale.
+
+**Taille et sauvegarde.** La base croît d'environ 2 Mo par jour. L'export `--utile` (voir plus haut)
+en garde l'essentiel pour l'analyse, sous une forme beaucoup plus légère. Pour sauvegarder sans risquer une copie
+incohérente pendant une collecte, utilisez la commande de sauvegarde de SQLite :
+`sqlite3 danfoss_history.db ".backup sauvegarde.db"`.
 
 ## 2. `meteo_correlation.py` : l'analyse
 
